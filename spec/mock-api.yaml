@@ -1,0 +1,1994 @@
+openapi: 3.0.3
+info:
+  title: 試験用モックAPI（poc-mock）
+  version: 1.0.0
+  description: |
+    机上評価の項目を MuleSoft の実機で確かめる試験で、Mule アプリと API プロキシが呼ぶモック API である。
+    Azure 上の RHEL 9 の VM（VM-B）で動く。動きの説明は要件書 `30-poc/common/mock-backend/mock-api-requirements.md` にある。
+    このファイルは、パス、項目、型、応答コードを機械で読める形にしたものである。
+    要件書とこのファイルが食い違うときは要件書を正とし、実装を止めずに README の「決め打ちした点」に書く。
+
+    共通の決まり:
+    - 認証はない。社内のネットワークからしか届かない場所に置く。
+    - 本文は JSON（UTF-8）。応答に出す時刻は ISO 8601 の日本時間（+09:00）。
+    - すべての応答にヘッダー `X-Mock-Run-Id`（今の runId）と `X-Mock-Seq`（起動からの通し番号）を付ける。
+    - 障害の注入（`POST /admin/fault`）は、各パスの処理より先に判定する。注入した応答の本文の code は `FAULT_INJECTED`（error、flaky）、`FAULT_HANG`（hang）、`FAULT_RATELIMIT`（ratelimit）。
+    - エラーの本文は、`/orders/v1` の下では受注照会 API の仕様（`spec/orders-api.yaml`）に合わせて `{"code", "message"}` とし、それ以外では `{"error": {"code", "message"}}` とする。
+    - 要求の検査で失敗したときは 400 を返す。FastAPI の既定の 422 は使わない。
+    - `/bulk/registrations` の行の中身は型で検査しない。形の正しくない行は、要求全体を断らずに、その行を `invalid` にする。
+  contact:
+    name: iPaaS PoC（MuleSoft 実機検証）
+servers:
+  - url: http://{vmB}:8080
+    description: VM-B。ポートは環境変数 PORT で変えられる
+    variables:
+      vmB:
+        default: poc-mock-vm
+        description: VM-B のホスト名か IP
+tags:
+  - name: 受注照会
+    description: API プロキシの後ろに置く受注照会。`spec/orders-api.yaml` と同じ形
+  - name: 遅い相手
+    description: 1 件ずつしか処理できない相手。キューの試験と連携先の停止の試験で使う
+  - name: まとめて登録
+    description: 100 行ずつ登録する相手。ファイル取り込みの試験で使う
+  - name: 管理
+    description: 試験ツール poc-test が使う。記録の対象外。障害の注入も効かない
+  - name: 死活
+    description: 死活確認。記録の対象外
+paths:
+  /orders/v1/orders:
+    get:
+      tags:
+        - 受注照会
+      summary: 受注の一覧を照会する
+      description: 受注日の期間、拠点、状態で絞った受注の一覧を返す。
+      operationId: listOrders
+      parameters:
+        - $ref: '#/components/parameters/From'
+        - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/SiteCode'
+        - $ref: '#/components/parameters/Status'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: 条件に合う受注の一覧
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderList'
+              example:
+                total: 2000
+                limit: 1
+                offset: 0
+                items:
+                  - orderId: SO-2026-000001
+                    orderDate: '2026-10-01'
+                    customerCode: C-10001
+                    customerName: 株式会社サンプル精機
+                    siteCode: JP-TKY
+                    siteName: 東京工場
+                    status: SHIPPED
+                    statusLabel: 出荷済み
+                    requestedDeliveryDate: '2026-10-15'
+                    totalAmount: 1284000
+                    currency: JPY
+        '400':
+          $ref: '#/components/responses/OrdersBadRequest'
+        '429':
+          $ref: '#/components/responses/OrdersFaultRateLimit'
+        '503':
+          $ref: '#/components/responses/OrdersFaultError'
+        '504':
+          $ref: '#/components/responses/OrdersFaultHang'
+        default:
+          $ref: '#/components/responses/OrdersFaultError'
+    post:
+      tags:
+        - 受注照会
+      summary: 本文の大きさと形を記録する（試験用）
+      description: |
+        受注照会 API の仕様にはない、試験用の受け口である（C-7 の JSON Threat Protection）。
+        1 MB までの JSON を受け取り、本文のバイト数、入れ子の深さ、いちばん長い文字列の長さを記録して返す。
+        ゲートウェイで断られるはずの本文が、ここに届いていないことを確かめるために使う。
+        入れ子の深さは、いちばん外側のオブジェクトか配列を 1 と数える。文字列の長さは文字数で数え、オブジェクトのキーも含める。
+      operationId: probeOrderBody
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              description: 任意の JSON。中身は検査しない
+            example:
+              orderNo: SO-2026-900001
+              customer:
+                code: C-10001
+                name: 株式会社サンプル精機
+              lines:
+                - itemCode: PRD-10021
+                  qty: 2
+      responses:
+        '201':
+          description: 受け取った
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BodyProbeResult'
+              example:
+                accepted: true
+                bytes: 142
+                depth: 3
+                maxStringLength: 14
+        '400':
+          $ref: '#/components/responses/OrdersBadRequest'
+        '413':
+          description: 本文が 1 MB を超えた
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrdersError'
+              example:
+                code: PAYLOAD_TOO_LARGE
+                message: 本文は 1 MB までにしてください。
+        '429':
+          $ref: '#/components/responses/OrdersFaultRateLimit'
+        '503':
+          $ref: '#/components/responses/OrdersFaultError'
+        '504':
+          $ref: '#/components/responses/OrdersFaultHang'
+        default:
+          $ref: '#/components/responses/OrdersFaultError'
+  /orders/v1/orders/{orderId}:
+    get:
+      tags:
+        - 受注照会
+      summary: 1 件の受注を照会する
+      operationId: getOrder
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: 受注の詳細
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+              example:
+                orderId: SO-2026-000001
+                orderDate: '2026-10-01'
+                customerCode: C-10001
+                customerName: 株式会社サンプル精機
+                siteCode: JP-TKY
+                siteName: 東京工場
+                status: SHIPPED
+                statusLabel: 出荷済み
+                requestedDeliveryDate: '2026-10-15'
+                totalAmount: 1284000
+                currency: JPY
+        '400':
+          $ref: '#/components/responses/OrdersBadRequest'
+        '404':
+          $ref: '#/components/responses/OrdersNotFound'
+        '429':
+          $ref: '#/components/responses/OrdersFaultRateLimit'
+        '503':
+          $ref: '#/components/responses/OrdersFaultError'
+        '504':
+          $ref: '#/components/responses/OrdersFaultHang'
+        default:
+          $ref: '#/components/responses/OrdersFaultError'
+  /orders/v1/orders/{orderId}/lines:
+    get:
+      tags:
+        - 受注照会
+      summary: 受注の明細を照会する
+      operationId: listOrderLines
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: 受注の明細。金額の和は受注の totalAmount と一致する
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                maxItems: 5
+                items:
+                  $ref: '#/components/schemas/OrderLine'
+              example:
+                - lineNo: 1
+                  itemCode: PRD-10021
+                  itemName: 制御盤ユニット A型
+                  quantity: 2
+                  unit: 台
+                  unitPrice: 480000
+                  amount: 960000
+                - lineNo: 2
+                  itemCode: PRT-55310
+                  itemName: 冷却ファン 120mm
+                  quantity: 12
+                  unit: 個
+                  unitPrice: 27000
+                  amount: 324000
+        '400':
+          $ref: '#/components/responses/OrdersBadRequest'
+        '404':
+          $ref: '#/components/responses/OrdersNotFound'
+        '429':
+          $ref: '#/components/responses/OrdersFaultRateLimit'
+        '503':
+          $ref: '#/components/responses/OrdersFaultError'
+        '504':
+          $ref: '#/components/responses/OrdersFaultHang'
+        default:
+          $ref: '#/components/responses/OrdersFaultError'
+  /slow/orders:
+    post:
+      tags:
+        - 遅い相手
+      summary: 受注を 1 件処理する（1 件ずつしか処理できない）
+      description: |
+        poc-queue-app の queue-worker-flow が呼ぶ。処理の順番は要件書の 4.2 のとおり。
+        1. 障害の注入を判定する。
+        2. 処理中の件数を 1 増やし、2 以上なら 409（CONCURRENT）を返して「重なり」として記録する。hang で止めている呼び出しは処理中に数えない。
+        3. receiptId と seq がない、または poison が true なら 400（INVALID）。設定 acceptPoison が true なら poison でも処理する。
+        4. 設定 slowDelayMs（既定 200）だけ待つ。障害 slow が効いていれば、その分を足す。
+        5. この run で同じ receiptId を既に処理していれば「二重」と数える（応答は 200 のまま）。
+        6. この run で処理した seq の最大値より小さい seq なら「順序の乱れ」と数える。二重のものは数えない。
+        7. 処理中の件数を 1 減らし、200 を返す。
+      operationId: processSlowOrder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SlowOrderRequest'
+            example:
+              runId: q1-20261222-101000
+              seq: 1
+              receiptId: 6f1c9a52-3d1e-4b8f-9b0e-2a7d4c1e5f60
+              orderNo: SO-2026-900001
+              amount: 12000
+              poison: false
+      responses:
+        '200':
+          description: 処理した
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlowOrderResult'
+              example:
+                receiptId: 6f1c9a52-3d1e-4b8f-9b0e-2a7d4c1e5f60
+                seq: 1
+                processedAt: '2026-12-22T10:10:00.215+09:00'
+                duplicate: false
+        '400':
+          description: receiptId か seq がない、または poison が true（acceptPoison が false のとき）
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: INVALID
+                  message: poison が true のデータは処理できません。
+        '409':
+          description: 処理中に次の呼び出しが来た（重なり）
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: CONCURRENT
+                  message: 前の受注を処理している間は受け付けられません。
+        '429':
+          $ref: '#/components/responses/FaultRateLimit'
+        '503':
+          $ref: '#/components/responses/FaultError'
+        '504':
+          $ref: '#/components/responses/FaultHang'
+        default:
+          $ref: '#/components/responses/FaultError'
+  /bulk/registrations:
+    post:
+      tags:
+        - まとめて登録
+      summary: 1〜100 行をまとめて登録する
+      description: |
+        poc-batch-app の register-step が呼ぶ。行ごとに次の順で判定する。
+        1. itemCode が `X-UNKNOWN-` で始まる → rejected（品目マスタにない）
+        2. 形が正しくない（regKey か itemCode が空、qty が 1 以上の整数でない、unitPrice が 0 以上の数でない、siteCode が 4 拠点にない）→ invalid
+        3. この run で同じ regKey を登録済み → duplicate（登録済みの件数は増やさない）
+        4. それ以外 → created
+        設定 bulkDelayMs（既定 50）だけ待ってから応答する。
+      operationId: registerBulk
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkRegistrationRequest'
+            example:
+              importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+              rows:
+                - regKey: R-F1A-000001
+                  itemCode: PRD-10021
+                  siteCode: JP-TKY
+                  qty: 3
+                  unitPrice: 48000
+                - regKey: R-F1A-000002
+                  itemCode: X-UNKNOWN-0007
+                  siteCode: JP-NGY
+                  qty: 1
+                  unitPrice: 1200
+      responses:
+        '200':
+          description: 判定した。行ごとの結果は results にある
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkRegistrationResult'
+              example:
+                importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+                received: 2
+                created: 1
+                duplicate: 0
+                rejected: 1
+                invalid: 0
+                results:
+                  - regKey: R-F1A-000001
+                    status: created
+                  - regKey: R-F1A-000002
+                    status: rejected
+                    reason: 品目マスタにない
+        '400':
+          description: JSON でない、importId がない、rows がないか 0 行
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: INVALID
+                  message: rows に 1 行以上を入れてください。
+        '413':
+          description: rows が 101 行以上
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: TOO_MANY_ROWS
+                  message: 1 回に送れるのは 100 行までです。
+        '429':
+          $ref: '#/components/responses/FaultRateLimit'
+        '503':
+          $ref: '#/components/responses/FaultError'
+        '504':
+          $ref: '#/components/responses/FaultHang'
+        default:
+          $ref: '#/components/responses/FaultError'
+  /bulk/import-reports:
+    post:
+      tags:
+        - まとめて登録
+      summary: Mule の Batch Job の集計を受け取る
+      description: |
+        poc-batch-app が Batch Job の On Complete で送る。試験ツールが、Mule の集計とモックの記録を突き合わせるために使う。
+        importId 以外の項目はなくても受け付け、知らない項目もそのまま残す。
+      operationId: receiveImportReport
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportReport'
+            example:
+              importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+              totalRecords: 50000
+              successfulRecords: 49975
+              failedRecords: 25
+              loadedRecords: 50000
+              processedRecords: 50000
+              elapsedTimeInMillis: 412000
+              completedAt: '2026-12-23T14:07:12.000+09:00'
+      responses:
+        '201':
+          description: 受け取って記録した
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportReportAccepted'
+              example:
+                accepted: true
+                importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+                runId: f1-20261223-140000
+        '400':
+          description: JSON でない、または importId がない
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: INVALID
+                  message: importId を入れてください。
+        '429':
+          $ref: '#/components/responses/FaultRateLimit'
+        '503':
+          $ref: '#/components/responses/FaultError'
+        '504':
+          $ref: '#/components/responses/FaultHang'
+        default:
+          $ref: '#/components/responses/FaultError'
+  /admin/reset:
+    post:
+      tags:
+        - 管理
+      summary: run を切り替える
+      description: |
+        今の run の集計をゼロにし、runId を変える。前の run の記録は SQLite に残る。
+        keepFaults が false なら、障害の注入と設定（slowDelayMs など）も既定に戻す。
+      operationId: resetRun
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetRequest'
+            example:
+              runId: q1-20261222-101000
+              keepFaults: false
+      responses:
+        '200':
+          description: 切り替えた
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetResult'
+              example:
+                runId: q1-20261222-101000
+                previousRunId: default
+                since: '2026-12-22T10:10:00.000+09:00'
+                keepFaults: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /admin/fault:
+    post:
+      tags:
+        - 管理
+      summary: 障害を注入する
+      description: |
+        パスごとに 1 つの障害を注入する。同じ target に注入し直すと、前のものを置き換える。mode が none なら、その target の障害を解く。
+        durationSec が 0 なら、解くまで続ける。時間が来たら自動で解き、解いた時刻を履歴に残す。
+        `/admin` と `/health` を target にはできない。
+      operationId: injectFault
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FaultRequest'
+            examples:
+              error:
+                summary: /slow/orders を 180 秒 503 にする（C-1）
+                value:
+                  target: /slow/orders
+                  mode: error
+                  status: 503
+                  durationSec: 180
+              hang:
+                summary: /slow/orders を 60 秒止める（C-3）
+                value:
+                  target: /slow/orders
+                  mode: hang
+                  durationSec: 60
+              flaky:
+                summary: /bulk/registrations の 3 割を 503 にする（F-5）
+                value:
+                  target: /bulk/registrations
+                  mode: flaky
+                  status: 503
+                  failRate: 0.3
+                  durationSec: 0
+      responses:
+        '200':
+          description: 注入した（mode が none なら解いた）
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Fault'
+              example:
+                target: /slow/orders
+                mode: error
+                status: 503
+                durationSec: 180
+                startedAt: '2026-12-22T10:20:20.000+09:00'
+                endsAt: '2026-12-22T10:23:20.000+09:00'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    get:
+      tags:
+        - 管理
+      summary: 効いている障害の一覧
+      operationId: listFaults
+      responses:
+        '200':
+          description: 効いている障害
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FaultList'
+              example:
+                faults:
+                  - target: /slow/orders
+                    mode: error
+                    status: 503
+                    durationSec: 180
+                    startedAt: '2026-12-22T10:20:20.000+09:00'
+                    endsAt: '2026-12-22T10:23:20.000+09:00'
+    delete:
+      tags:
+        - 管理
+      summary: 障害を解く
+      operationId: clearFaults
+      parameters:
+        - name: target
+          in: query
+          required: false
+          description: 解く対象。省くとすべて解く
+          schema:
+            type: string
+            example: /slow/orders
+      responses:
+        '200':
+          description: 解いた障害の一覧
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FaultList'
+              example:
+                faults:
+                  - target: /slow/orders
+                    mode: error
+                    status: 503
+                    durationSec: 180
+                    startedAt: '2026-12-22T10:20:20.000+09:00'
+                    endsAt: '2026-12-22T10:21:05.000+09:00'
+  /admin/config:
+    post:
+      tags:
+        - 管理
+      summary: 設定を変える
+      description: 指定した項目だけを変え、変えた後のすべての値を返す。`POST /admin/reset`（keepFaults が false）で既定に戻る。
+      operationId: updateConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPatch'
+            example:
+              acceptPoison: true
+      responses:
+        '200':
+          description: 今の設定
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MockConfig'
+              example:
+                slowDelayMs: 200
+                bulkDelayMs: 50
+                acceptPoison: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /admin/stats:
+    get:
+      tags:
+        - 管理
+      summary: 今の run の集計
+      description: 50 万件の記録がある run でも 1 秒以内に返す。処理時間は、モックが受けてから返すまでの時間で、hang で止めた呼び出しは含めない。
+      operationId: getStats
+      responses:
+        '200':
+          description: 今の run の集計
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stats'
+              example:
+                runId: q1-20261222-101000
+                since: '2026-12-22T10:10:00.000+09:00'
+                now: '2026-12-22T10:15:12.345+09:00'
+                config:
+                  slowDelayMs: 200
+                  bulkDelayMs: 50
+                  acceptPoison: false
+                faultsActive: []
+                faultHistory:
+                  - target: /slow/orders
+                    mode: error
+                    status: 503
+                    startedAt: '2026-12-22T10:11:00.000+09:00'
+                    endedAt: '2026-12-22T10:14:00.000+09:00'
+                endpoints:
+                  /slow/orders:
+                    received: 1012
+                    byStatus:
+                      '200': 1000
+                      '400': 12
+                    okUnique: 1000
+                    duplicates: 0
+                    outOfOrder: 0
+                    overlaps: 0
+                    maxInflight: 1
+                    firstAt: '2026-12-22T10:10:01.020+09:00'
+                    lastAt: '2026-12-22T10:15:10.880+09:00'
+                    latencyMs:
+                      p50: 201
+                      p95: 203
+                      p99: 205
+                      max: 230
+                  /bulk/registrations:
+                    calls: 0
+                    byStatus: {}
+                    rows:
+                      received: 0
+                      created: 0
+                      duplicate: 0
+                      rejected: 0
+                      invalid: 0
+                    distinctCreated: 0
+                    maxRowsPerCall: 0
+                    latencyMs:
+                      p50: null
+                      p95: null
+                      p99: null
+                      max: null
+                  /orders/v1:
+                    received: 0
+                    byStatus: {}
+                    post:
+                      received: 0
+                      maxDepthSeen: 0
+                      maxStringLengthSeen: 0
+                    latencyMs:
+                      p50: null
+                      p95: null
+                      p99: null
+                      max: null
+                importReports: 0
+  /admin/timeline:
+    get:
+      tags:
+        - 管理
+      summary: 時間の区切りごとの呼び出し数
+      operationId: getTimeline
+      parameters:
+        - name: path
+          in: query
+          required: false
+          description: 対象のパスの前方一致（例：/slow/orders、/orders/v1）。省くとすべてのパス
+          schema:
+            type: string
+        - name: bucketSec
+          in: query
+          required: false
+          description: 区切りの秒数
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 3600
+            default: 1
+      responses:
+        '200':
+          description: 区切りの開始時刻の順。呼び出しのない区切りは含めない
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TimelineBucket'
+              example:
+                - t: '2026-12-22T10:20:20.000+09:00'
+                  total: 5
+                  byStatus:
+                    '200': 3
+                    '503': 2
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /admin/events:
+    get:
+      tags:
+        - 管理
+      summary: 記録そのもの
+      description: 受けた時刻の順に返す。件数が多くても、全件を一度にメモリに載せずに流して返す。
+      operationId: getEvents
+      parameters:
+        - name: path
+          in: query
+          required: false
+          description: 対象のパスの前方一致。省くとすべてのパス
+          schema:
+            type: string
+        - name: runId
+          in: query
+          required: false
+          description: 対象の run。省くと今の run
+          schema:
+            type: string
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - csv
+              - json
+            default: csv
+      responses:
+        '200':
+          description: 記録。CSV の 1 行目は見出しで、列は RequestEvent の項目と同じ名前・同じ順
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                id,runId,receivedAt,respondedAt,method,path,pathTemplate,sourceIp,xForwardedFor,status,latencyMs,fault,seq,receiptId,importId,rowCount,duplicate,outOfOrder,overlap,bodyBytes,jsonDepth,maxStringLength
+                1,q1-20261222-101000,2026-12-22T10:10:01.020+09:00,2026-12-22T10:10:01.221+09:00,POST,/slow/orders,/slow/orders,10.0.1.4,,200,201,,1,6f1c9a52-3d1e-4b8f-9b0e-2a7d4c1e5f60,,,false,false,false,151,1,36
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RequestEvent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: 指定した runId の記録がない
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WrappedError'
+              example:
+                error:
+                  code: NOT_FOUND
+                  message: runId q9-20261222-000000 の記録はありません。
+  /admin/import-reports:
+    get:
+      tags:
+        - 管理
+      summary: 受け取った Batch Job の集計の一覧
+      operationId: listImportReports
+      parameters:
+        - name: runId
+          in: query
+          required: false
+          description: 対象の run。省くと今の run
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 受けた時刻の順
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ImportReportRecord'
+              example:
+                - runId: f1-20261223-140000
+                  importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+                  receivedAt: '2026-12-23T14:07:12.120+09:00'
+                  report:
+                    importId: b2d4e6f8-1a3c-4e5f-8a9b-0c1d2e3f4a5b
+                    totalRecords: 50000
+                    successfulRecords: 49975
+                    failedRecords: 25
+  /health:
+    get:
+      tags:
+        - 死活
+      summary: 死活確認
+      operationId: getHealth
+      responses:
+        '200':
+          description: 動いている
+          headers:
+            X-Mock-Run-Id:
+              $ref: '#/components/headers/X-Mock-Run-Id'
+            X-Mock-Seq:
+              $ref: '#/components/headers/X-Mock-Seq'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+                version: 1.0.0
+                runId: default
+                uptimeSec: 123
+components:
+  headers:
+    X-Mock-Run-Id:
+      description: 今の runId
+      schema:
+        type: string
+    X-Mock-Seq:
+      description: 起動からの通し番号
+      schema:
+        type: integer
+        minimum: 1
+    Retry-After:
+      description: 次に呼んでよいまでの秒数
+      schema:
+        type: integer
+        example: 1
+  parameters:
+    From:
+      name: from
+      in: query
+      required: false
+      description: 受注日の開始日（この日を含む）
+      schema:
+        type: string
+        format: date
+        example: '2026-12-01'
+    To:
+      name: to
+      in: query
+      required: false
+      description: 受注日の終了日（この日を含む）
+      schema:
+        type: string
+        format: date
+        example: '2026-12-31'
+    SiteCode:
+      name: siteCode
+      in: query
+      required: false
+      description: 出荷する拠点のコード
+      schema:
+        $ref: '#/components/schemas/SiteCode'
+    Status:
+      name: status
+      in: query
+      required: false
+      description: 受注の状態
+      schema:
+        $ref: '#/components/schemas/OrderStatus'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: 1 回に返す最大件数（1〜500）。範囲の外なら 400
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 50
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: 読み飛ばす件数
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      description: 受注番号。パターンに合わなければ 400、ないなら 404
+      schema:
+        type: string
+        pattern: ^SO-[0-9]{4}-[0-9]{6}$
+        example: SO-2026-000001
+  schemas:
+    SiteCode:
+      type: string
+      enum:
+        - JP-TKY
+        - JP-NGY
+        - JP-OSK
+        - TH-BKK
+      description: 拠点。名前は JP-TKY 東京工場、JP-NGY 名古屋工場、JP-OSK 大阪物流センター、TH-BKK バンコク工場
+    OrderStatus:
+      type: string
+      enum:
+        - RECEIVED
+        - ALLOCATED
+        - SHIPPED
+        - INVOICED
+        - CANCELLED
+      description: 受注の状態。表示名は RECEIVED 受付、ALLOCATED 引当済み、SHIPPED 出荷済み、INVOICED 請求済み、CANCELLED 取消
+    Order:
+      type: object
+      description: 受注。データは起動時に乱数の種（MOCK_SEED、既定 20261220）から 2,000 件作る。受注日は 2026-10-01〜2027-01-31
+      required:
+        - orderId
+        - orderDate
+        - customerCode
+        - siteCode
+        - status
+      properties:
+        orderId:
+          type: string
+          pattern: ^SO-[0-9]{4}-[0-9]{6}$
+          description: 受注番号。SO-2026- か SO-2027- に 6 桁の連番
+        orderDate:
+          type: string
+          format: date
+        customerCode:
+          type: string
+          description: 得意先コード。得意先は 40 社
+        customerName:
+          type: string
+          description: 架空とすぐ分かる名前を機械的に組み合わせて作る（例：株式会社サンプル精機）
+        siteCode:
+          $ref: '#/components/schemas/SiteCode'
+        siteName:
+          type: string
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        statusLabel:
+          type: string
+        requestedDeliveryDate:
+          type: string
+          format: date
+        totalAmount:
+          type: integer
+          description: 受注金額（税抜）。明細の amount の和
+        currency:
+          type: string
+          enum:
+            - JPY
+    OrderList:
+      type: object
+      required:
+        - total
+        - limit
+        - offset
+        - items
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          description: 条件に合う件数の合計
+        limit:
+          type: integer
+        offset:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+    OrderLine:
+      type: object
+      required:
+        - lineNo
+        - itemCode
+        - quantity
+        - unitPrice
+        - amount
+      properties:
+        lineNo:
+          type: integer
+          minimum: 1
+        itemCode:
+          type: string
+          pattern: ^(PRD|PRT)-[0-9]{5}$
+        itemName:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+        unit:
+          type: string
+        unitPrice:
+          type: integer
+          minimum: 0
+        amount:
+          type: integer
+          description: quantity × unitPrice
+    BodyProbeResult:
+      type: object
+      required:
+        - accepted
+        - bytes
+        - depth
+        - maxStringLength
+      properties:
+        accepted:
+          type: boolean
+          enum:
+            - true
+        bytes:
+          type: integer
+          minimum: 0
+          description: 本文のバイト数
+        depth:
+          type: integer
+          minimum: 0
+          description: 入れ子の深さ。いちばん外側のオブジェクトか配列が 1
+        maxStringLength:
+          type: integer
+          minimum: 0
+          description: いちばん長い文字列の文字数（キーを含む）
+    SlowOrderRequest:
+      type: object
+      description: queue-worker-flow が送る。receiptId と seq がなければ 400
+      required:
+        - receiptId
+        - seq
+      properties:
+        runId:
+          type: string
+          description: 試験ツールが付けた run の名前。モックは記録するだけで、判定には今の runId を使う
+        seq:
+          type: integer
+          minimum: 1
+          description: 試験ツールが付けた 1 からの連番。順序の乱れの判定に使う
+        receiptId:
+          type: string
+          description: poc-queue-app の受付で付けた ID（UUID）。二重の判定に使う
+        orderNo:
+          type: string
+        amount:
+          type: integer
+          minimum: 0
+        poison:
+          type: boolean
+          default: false
+          description: true なら 400 を返す（acceptPoison が true のときを除く）
+    SlowOrderResult:
+      type: object
+      required:
+        - receiptId
+        - seq
+        - processedAt
+        - duplicate
+      properties:
+        receiptId:
+          type: string
+        seq:
+          type: integer
+        processedAt:
+          type: string
+          format: date-time
+        duplicate:
+          type: boolean
+          description: この run で同じ receiptId を既に処理していたら true
+    BulkRegistrationRequest:
+      type: object
+      required:
+        - importId
+        - rows
+      properties:
+        importId:
+          type: string
+          description: poc-batch-app の取り込み ID（UUID）
+        rows:
+          type: array
+          minItems: 1
+          description: 1〜100 行。0 行なら 400、101 行以上なら 413。行の数の上限は、413 を返すために型では縛らない
+          items:
+            $ref: '#/components/schemas/RegistrationRow'
+    RegistrationRow:
+      type: object
+      description: |
+        期待する形は regKey（空でない文字列）、itemCode（空でない文字列）、siteCode（4 拠点のどれか）、qty（1 以上の整数）、unitPrice（0 以上の数）。
+        形が違っても要求全体は断らず、その行を invalid にする。そのため各項目の型は縛らない。
+      properties:
+        regKey:
+          description: 登録キー。二重の判定に使う。例 R-F1A-000001
+        itemCode:
+          description: 品目コード。X-UNKNOWN- で始まると rejected。例 PRD-10021
+        siteCode:
+          description: 拠点のコード。例 JP-TKY
+        qty:
+          description: 数量。1 以上の整数
+        unitPrice:
+          description: 単価。0 以上の数
+    BulkRegistrationResult:
+      type: object
+      required:
+        - importId
+        - received
+        - created
+        - duplicate
+        - rejected
+        - invalid
+        - results
+      properties:
+        importId:
+          type: string
+        received:
+          type: integer
+          minimum: 0
+        created:
+          type: integer
+          minimum: 0
+        duplicate:
+          type: integer
+          minimum: 0
+        rejected:
+          type: integer
+          minimum: 0
+        invalid:
+          type: integer
+          minimum: 0
+        results:
+          type: array
+          description: 要求の rows と同じ順
+          items:
+            $ref: '#/components/schemas/RegistrationRowResult'
+    RegistrationRowResult:
+      type: object
+      required:
+        - regKey
+        - status
+      properties:
+        regKey:
+          type: string
+          nullable: true
+          description: 要求の regKey。文字列でなければ null
+        status:
+          type: string
+          enum:
+            - created
+            - duplicate
+            - rejected
+            - invalid
+        reason:
+          type: string
+          description: rejected と invalid のときの理由（日本語）
+    ImportReport:
+      type: object
+      required:
+        - importId
+      additionalProperties: true
+      properties:
+        importId:
+          type: string
+        totalRecords:
+          type: integer
+        successfulRecords:
+          type: integer
+        failedRecords:
+          type: integer
+        loadedRecords:
+          type: integer
+        processedRecords:
+          type: integer
+        elapsedTimeInMillis:
+          type: integer
+        completedAt:
+          type: string
+          format: date-time
+    ImportReportAccepted:
+      type: object
+      required:
+        - accepted
+        - importId
+        - runId
+      properties:
+        accepted:
+          type: boolean
+          enum:
+            - true
+        importId:
+          type: string
+        runId:
+          type: string
+          description: 記録に付けた今の runId
+    ImportReportRecord:
+      type: object
+      required:
+        - runId
+        - importId
+        - receivedAt
+        - report
+      properties:
+        runId:
+          type: string
+        importId:
+          type: string
+        receivedAt:
+          type: string
+          format: date-time
+        report:
+          $ref: '#/components/schemas/ImportReport'
+    ResetRequest:
+      type: object
+      required:
+        - runId
+      properties:
+        runId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$
+          description: run の名前。試験ツールは <試験 ID>[-<label>]-<YYYYMMDD-HHMMSS>（日本時間）で付ける
+        keepFaults:
+          type: boolean
+          default: false
+          description: true なら障害の注入と設定を引き継ぐ
+    ResetResult:
+      type: object
+      required:
+        - runId
+        - previousRunId
+        - since
+        - keepFaults
+      properties:
+        runId:
+          type: string
+        previousRunId:
+          type: string
+        since:
+          type: string
+          format: date-time
+        keepFaults:
+          type: boolean
+    FaultMode:
+      type: string
+      enum:
+        - error
+        - hang
+        - slow
+        - flaky
+        - ratelimit
+        - none
+      description: |
+        error：すぐに status のコードを返す。
+        hang：応答を返さずに待ち、止める時間が終わる（durationSec の残りか 120 秒の短いほう）と 504 を返す。
+        slow：通常の処理の前に delayMs だけ待つ。
+        flaky：failRate の割合で status のコードを返し、残りは通常どおり処理する。乱数の種は固定する。
+        ratelimit：対象のパスへの直近 1 秒の呼び出しが rps 以上なら 429 と Retry-After 1 を返す。
+        none：その target の障害を解く。
+    FaultRequest:
+      type: object
+      required:
+        - target
+        - mode
+      properties:
+        target:
+          type: string
+          description: 対象のパスの前方一致（/slow/orders、/bulk/registrations、/orders/v1 など）。すべてなら *
+          example: /slow/orders
+        mode:
+          $ref: '#/components/schemas/FaultMode'
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          default: 503
+          description: error と flaky で返すコード
+        delayMs:
+          type: integer
+          minimum: 0
+          description: slow で足す待ち時間。slow では必須
+        failRate:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: flaky で失敗させる割合。flaky では必須
+        rps:
+          type: integer
+          minimum: 1
+          description: ratelimit の 1 秒あたりの上限。ratelimit では必須
+        durationSec:
+          type: integer
+          minimum: 0
+          default: 0
+          description: 続ける秒数。0 なら解くまで続ける
+    Fault:
+      type: object
+      required:
+        - target
+        - mode
+        - durationSec
+        - startedAt
+        - endsAt
+      properties:
+        target:
+          type: string
+        mode:
+          $ref: '#/components/schemas/FaultMode'
+        status:
+          type: integer
+        delayMs:
+          type: integer
+        failRate:
+          type: number
+        rps:
+          type: integer
+        durationSec:
+          type: integer
+        startedAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: 自動で解く時刻。durationSec が 0 なら null。解いた後の一覧では、解いた時刻
+    FaultList:
+      type: object
+      required:
+        - faults
+      properties:
+        faults:
+          type: array
+          items:
+            $ref: '#/components/schemas/Fault'
+    FaultHistoryEntry:
+      type: object
+      required:
+        - target
+        - mode
+        - startedAt
+        - endedAt
+      properties:
+        target:
+          type: string
+        mode:
+          $ref: '#/components/schemas/FaultMode'
+        status:
+          type: integer
+        delayMs:
+          type: integer
+        failRate:
+          type: number
+        rps:
+          type: integer
+        startedAt:
+          type: string
+          format: date-time
+        endedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: 解いた時刻。まだ効いていれば null
+    ConfigPatch:
+      type: object
+      description: 指定した項目だけを変える
+      properties:
+        slowDelayMs:
+          type: integer
+          minimum: 0
+        bulkDelayMs:
+          type: integer
+          minimum: 0
+        acceptPoison:
+          type: boolean
+    MockConfig:
+      type: object
+      required:
+        - slowDelayMs
+        - bulkDelayMs
+        - acceptPoison
+      properties:
+        slowDelayMs:
+          type: integer
+          minimum: 0
+          default: 200
+          description: /slow/orders の 1 件の処理時間
+        bulkDelayMs:
+          type: integer
+          minimum: 0
+          default: 50
+          description: /bulk/registrations の 1 回の処理時間
+        acceptPoison:
+          type: boolean
+          default: false
+          description: true なら /slow/orders は poison のデータも処理する（Q-4 で DLQ から戻した分を通すため）
+    StatusCounts:
+      type: object
+      description: 応答コード（文字列）ごとの件数
+      additionalProperties:
+        type: integer
+        minimum: 0
+    LatencyStats:
+      type: object
+      description: 処理時間（ミリ秒）。呼び出しがなければ null
+      required:
+        - p50
+        - p95
+        - p99
+        - max
+      properties:
+        p50:
+          type: number
+          nullable: true
+        p95:
+          type: number
+          nullable: true
+        p99:
+          type: number
+          nullable: true
+        max:
+          type: number
+          nullable: true
+    SlowOrdersStats:
+      type: object
+      required:
+        - received
+        - byStatus
+        - okUnique
+        - duplicates
+        - outOfOrder
+        - overlaps
+        - maxInflight
+        - firstAt
+        - lastAt
+        - latencyMs
+      properties:
+        received:
+          type: integer
+          minimum: 0
+        byStatus:
+          $ref: '#/components/schemas/StatusCounts'
+        okUnique:
+          type: integer
+          minimum: 0
+          description: 200 で処理した receiptId の種類の数
+        duplicates:
+          type: integer
+          minimum: 0
+        outOfOrder:
+          type: integer
+          minimum: 0
+        overlaps:
+          type: integer
+          minimum: 0
+          description: 409 を返した回数
+        maxInflight:
+          type: integer
+          minimum: 0
+          description: 処理中の件数の最大。重なりの呼び出しを数えた瞬間の値を含む
+        firstAt:
+          type: string
+          format: date-time
+          nullable: true
+        lastAt:
+          type: string
+          format: date-time
+          nullable: true
+        latencyMs:
+          $ref: '#/components/schemas/LatencyStats'
+    BulkRowCounts:
+      type: object
+      required:
+        - received
+        - created
+        - duplicate
+        - rejected
+        - invalid
+      properties:
+        received:
+          type: integer
+          minimum: 0
+        created:
+          type: integer
+          minimum: 0
+        duplicate:
+          type: integer
+          minimum: 0
+        rejected:
+          type: integer
+          minimum: 0
+        invalid:
+          type: integer
+          minimum: 0
+    BulkRegistrationsStats:
+      type: object
+      required:
+        - calls
+        - byStatus
+        - rows
+        - distinctCreated
+        - maxRowsPerCall
+        - latencyMs
+      properties:
+        calls:
+          type: integer
+          minimum: 0
+        byStatus:
+          $ref: '#/components/schemas/StatusCounts'
+        rows:
+          $ref: '#/components/schemas/BulkRowCounts'
+        distinctCreated:
+          type: integer
+          minimum: 0
+          description: この run で created にした regKey の種類の数
+        maxRowsPerCall:
+          type: integer
+          minimum: 0
+        latencyMs:
+          $ref: '#/components/schemas/LatencyStats'
+    OrdersPostStats:
+      type: object
+      required:
+        - received
+        - maxDepthSeen
+        - maxStringLengthSeen
+      properties:
+        received:
+          type: integer
+          minimum: 0
+        maxDepthSeen:
+          type: integer
+          minimum: 0
+        maxStringLengthSeen:
+          type: integer
+          minimum: 0
+    OrdersStats:
+      type: object
+      required:
+        - received
+        - byStatus
+        - post
+        - latencyMs
+      properties:
+        received:
+          type: integer
+          minimum: 0
+          description: /orders/v1 の下のすべての呼び出し（GET と POST）
+        byStatus:
+          $ref: '#/components/schemas/StatusCounts'
+        post:
+          $ref: '#/components/schemas/OrdersPostStats'
+        latencyMs:
+          $ref: '#/components/schemas/LatencyStats'
+    Stats:
+      type: object
+      required:
+        - runId
+        - since
+        - now
+        - config
+        - faultsActive
+        - faultHistory
+        - endpoints
+        - importReports
+      properties:
+        runId:
+          type: string
+        since:
+          type: string
+          format: date-time
+        now:
+          type: string
+          format: date-time
+        config:
+          $ref: '#/components/schemas/MockConfig'
+        faultsActive:
+          type: array
+          items:
+            $ref: '#/components/schemas/Fault'
+        faultHistory:
+          type: array
+          description: この run の注入と解除の履歴
+          items:
+            $ref: '#/components/schemas/FaultHistoryEntry'
+        endpoints:
+          type: object
+          required:
+            - /slow/orders
+            - /bulk/registrations
+            - /orders/v1
+          properties:
+            /slow/orders:
+              $ref: '#/components/schemas/SlowOrdersStats'
+            /bulk/registrations:
+              $ref: '#/components/schemas/BulkRegistrationsStats'
+            /orders/v1:
+              $ref: '#/components/schemas/OrdersStats'
+        importReports:
+          type: integer
+          minimum: 0
+          description: この run で受けた import-report の数
+    TimelineBucket:
+      type: object
+      required:
+        - t
+        - total
+        - byStatus
+      properties:
+        t:
+          type: string
+          format: date-time
+          description: 区切りの開始時刻
+        total:
+          type: integer
+          minimum: 0
+        byStatus:
+          $ref: '#/components/schemas/StatusCounts'
+    RequestEvent:
+      type: object
+      description: requests 表の 1 行。該当しない項目は null
+      required:
+        - id
+        - runId
+        - receivedAt
+        - respondedAt
+        - method
+        - path
+        - pathTemplate
+        - sourceIp
+        - status
+        - latencyMs
+      properties:
+        id:
+          type: integer
+        runId:
+          type: string
+        receivedAt:
+          type: string
+          format: date-time
+        respondedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: hang で止めた後に返した時刻を含む。応答できなかったら null
+        method:
+          type: string
+        path:
+          type: string
+        pathTemplate:
+          type: string
+          description: 例 /orders/v1/orders/{orderId}
+        sourceIp:
+          type: string
+        xForwardedFor:
+          type: string
+          nullable: true
+        status:
+          type: integer
+          nullable: true
+        latencyMs:
+          type: number
+          nullable: true
+        fault:
+          type: string
+          nullable: true
+          enum:
+            - error
+            - hang
+            - slow
+            - flaky
+            - ratelimit
+            - null
+        seq:
+          type: integer
+          nullable: true
+        receiptId:
+          type: string
+          nullable: true
+        importId:
+          type: string
+          nullable: true
+        rowCount:
+          type: integer
+          nullable: true
+        duplicate:
+          type: boolean
+          nullable: true
+        outOfOrder:
+          type: boolean
+          nullable: true
+        overlap:
+          type: boolean
+          nullable: true
+        bodyBytes:
+          type: integer
+          nullable: true
+        jsonDepth:
+          type: integer
+          nullable: true
+        maxStringLength:
+          type: integer
+          nullable: true
+    Health:
+      type: object
+      required:
+        - status
+        - version
+        - runId
+        - uptimeSec
+      properties:
+        status:
+          type: string
+          enum:
+            - ok
+        version:
+          type: string
+        runId:
+          type: string
+        uptimeSec:
+          type: integer
+          minimum: 0
+    WrappedError:
+      type: object
+      description: /orders/v1 の外のエラーの本文
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: string
+              pattern: ^[A-Z][A-Z_]*$
+            message:
+              type: string
+    OrdersError:
+      type: object
+      description: /orders/v1 の下のエラーの本文。受注照会 API の仕様の Error と同じ形
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          pattern: ^[A-Z][A-Z_]*$
+        message:
+          type: string
+  responses:
+    BadRequest:
+      description: 要求の形が正しくない
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WrappedError'
+          example:
+            error:
+              code: INVALID
+              message: runId を入れてください。
+    FaultError:
+      description: 障害の注入（error か flaky）。コードは注入のときの status（既定 503）
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WrappedError'
+          example:
+            error:
+              code: FAULT_INJECTED
+              message: 障害を注入しています。
+    FaultHang:
+      description: 障害の注入（hang）。止める時間が終わってから返す
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WrappedError'
+          example:
+            error:
+              code: FAULT_HANG
+              message: 応答を止めていました。
+    FaultRateLimit:
+      description: 障害の注入（ratelimit）で上限を超えた
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WrappedError'
+          example:
+            error:
+              code: FAULT_RATELIMIT
+              message: 呼び出しの上限を超えました。
+    OrdersBadRequest:
+      description: 条件や本文が正しくない（limit が 1〜500 の外、日付の形が違う、enum にない値、orderId がパターンに合わない、JSON でない）
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OrdersError'
+          example:
+            code: INVALID_PARAMETER
+            message: from には YYYY-MM-DD 形式の日付を指定してください。
+    OrdersNotFound:
+      description: 指定した受注がない
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OrdersError'
+          example:
+            code: NOT_FOUND
+            message: 受注番号 SO-2026-999999 は見つかりません。
+    OrdersFaultError:
+      description: 障害の注入（error か flaky）。コードは注入のときの status（既定 503）
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OrdersError'
+          example:
+            code: FAULT_INJECTED
+            message: 障害を注入しています。
+    OrdersFaultHang:
+      description: 障害の注入（hang）。止める時間が終わってから返す
+      headers:
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OrdersError'
+          example:
+            code: FAULT_HANG
+            message: 応答を止めていました。
+    OrdersFaultRateLimit:
+      description: 障害の注入（ratelimit）で上限を超えた
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Mock-Run-Id:
+          $ref: '#/components/headers/X-Mock-Run-Id'
+        X-Mock-Seq:
+          $ref: '#/components/headers/X-Mock-Seq'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OrdersError'
+          example:
+            code: FAULT_RATELIMIT
+            message: 呼び出しの上限を超えました。

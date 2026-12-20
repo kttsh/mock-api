@@ -1,0 +1,32 @@
+[Unit]
+Description=poc-mock（MuleSoft の実機検証で使う試験用のモック API）
+Documentation=file:///opt/poc-mock/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pocmock
+Group=pocmock
+EnvironmentFile=/etc/poc-mock/poc-mock.env
+Environment=PYTHONPATH=/opt/poc-mock/app
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/var/lib/poc-mock
+ExecStart=/opt/poc-mock/venv/bin/python -m poc_mock
+Restart=on-failure
+RestartSec=2
+# SIGTERM を受けたら、処理中の呼び出しを 5 秒まで待ち、記録を書き込んでから終わる
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+# 書けるのはデータのディレクトリだけにする
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/poc-mock
+
+[Install]
+WantedBy=multi-user.target

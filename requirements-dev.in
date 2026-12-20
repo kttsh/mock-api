@@ -1,0 +1,4 @@
+# 試験で使うライブラリ（版は書かない）。tools/lock-requirements.sh がこれから requirements-dev.txt を作る。
+# httpx2 は Starlette（FastAPI）の TestClient が使う HTTP クライアント（httpx の後継）。
+pytest
+httpx2

@@ -1,0 +1,5 @@
+# 試験で使うライブラリの版（requirements.txt に足す）。
+# 2026-12-20 に Web 検索で調べた版で、pip で入れて確かめてはいない（README の「版の記録」）。
+-r requirements.txt
+pytest==9.1.1
+httpx2==2.18.1

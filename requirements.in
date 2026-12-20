@@ -1,0 +1,5 @@
+# 本番で直接入れるライブラリ（版は書かない）。tools/lock-requirements.sh がこれから requirements.txt を作る。
+# starlette は fastapi が版を決めて入れる（コードからも import するが、別に固定しない）。
+fastapi
+uvicorn
+pydantic
